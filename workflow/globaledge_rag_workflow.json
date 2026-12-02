@@ -1,0 +1,759 @@
+{
+  "name": "GlobalEdge Brokerage - Financial Market Intelligence RAG (PoC)",
+  "nodes": [
+    {
+      "parameters": {
+        "width": 760,
+        "height": 480,
+        "color": 5,
+        "content": "## PHASE 1 - Data Preparation & Ingestion\n\n**Sources loaded:** global_news.csv, stock_price_details.csv, sec_filings_10q.pdf\n(paths pasted from n8n 'Manage Files' after upload)\n\n**Chunking (Recursive Character Text Splitter):**\n- Chunk size 1000 characters / overlap 150\n- Rationale: news rows and 10-Q sections are prose paragraphs; 1000 chars (~180-220 words)\n  keeps a chunk to roughly one idea/paragraph without splitting a sentence across chunks.\n  150-char overlap (15%) preserves context at chunk boundaries without heavily duplicating\n  the index.\n\n**Embedding model: OpenAI text-embedding-3-small**\n- Rationale: strong semantic quality for financial text at 1/6th the cost of\n  text-embedding-3-large - appropriate for a proof-of-concept. Pinecone index MUST be\n  created with Dimensions=1536 and Metric=Cosine to match this model's output.\n\n**Vector store: Pinecone**\n- Rationale: fully managed, no server for a non-technical broker-ops team to maintain,\n  and is the store used in the lab's sample solution / native n8n Vector Store node."
+      },
+      "name": "Sticky Note - Phase 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -680,
+        120
+      ],
+      "id": "sticky-note---phase-1"
+    },
+    {
+      "parameters": {
+        "width": 760,
+        "height": 420,
+        "color": 4,
+        "content": "## PHASE 2 - Question Answering (RAG)\n\n**Retriever:** Vector Store Retriever, Top K = 4\n- Rationale: 4 chunks is enough to ground an answer in 2-3 sources without flooding the\n  prompt or raising latency/cost.\n\n**Chat Model: gpt-4o-mini**, temperature 0.2, top_p 1.0, max_tokens 500\n- Rationale: low temperature keeps answers grounded/consistent (important for compliance);\n  gpt-4o-mini balances quality against per-query cost.\n\n**System Prompt** enforces grounded, sourced, non-advisory answers, and MUST include the\nliteral {context} placeholder - the Retrieval QA Chain requires it to inject retrieved\nchunks. Without it you'll get 'Prompt must include a context variable'."
+      },
+      "name": "Sticky Note - Phase 2 QA",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -680,
+        900
+      ],
+      "id": "sticky-note---phase-2-qa"
+    },
+    {
+      "parameters": {
+        "width": 780,
+        "height": 420,
+        "color": 3,
+        "content": "## PHASE 2 - LLM-as-a-Judge Evaluation\n\n**Evaluator: gpt-4o-mini** (OpenAI node, Resource=Chat, Operation=Message a Model)\n- Rationale: same-family model keeps eval cost low; a separate call (not the answering\n  model itself) avoids the model grading its own homework in-context.\n\n**Metrics scored 1-5 (RAGAS-style), matching the lab's pre-built 'evaluation_results'\nData Table columns:**\n- relevance - does the answer address the broker's actual question?\n- groundedness - is every claim supported by the retrieved chunks (no hallucination)?\n- context_precision - how much of the retrieved context is actually relevant (low noise)?\n- context_recall - does retrieved context contain everything needed to fully answer?\nVerdict = 'Pass' if the average of the four >= 3.5, else 'Fail'.\n\n**Judge output shape** (OpenAI Responses API): the JSON text lives at\n$json.output[0].content[0].text - parse that, not $json.message.content.\n\n**Data Table columns (as pre-built in the lab):** chatinput, Answer, relevance,\ngroundedness, context_precision, context_recall, verdict. Consider adding a config_name\ncolumn yourself so the 3 Tuned RAG runs (below) can be told apart later."
+      },
+      "name": "Sticky Note - Phase 2 Eval",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        180,
+        1750
+      ],
+      "id": "sticky-note---phase-2-eval"
+    },
+    {
+      "parameters": {
+        "width": 900,
+        "height": 460,
+        "color": 7,
+        "content": "## Tuned RAG Comparison - 3 Configurations to Re-Run\n\nRe-run Phase 1 (re-chunk/re-embed) + Phase 2 for each config below. If you add a\nconfig_name column to evaluation_results, set it in Extract Evaluation Metrics before\neach re-run so rows stay distinguishable.\n\n**Config 1 - Precision-Focused** (best for compliance/fact lookups)\nchunk_size=500, chunk_overlap=50, top_k=3, temperature=0.0, top_p=0.9, max_tokens=300\nRationale: tight chunks + few retrieved + zero temperature = short, highly deterministic,\nsource-anchored answers. Best when a broker needs an exact risk disclosure.\n\n**Config 2 - Balanced** (default / good general-purpose)\nchunk_size=1000, chunk_overlap=150, top_k=4, temperature=0.2, top_p=1.0, max_tokens=500\nRationale: this is the Phase 1/2 baseline above - balances completeness and coherence.\n\n**Config 3 - Broad-Context** (best for synthesis across sources)\nchunk_size=1500, chunk_overlap=250, top_k=6, temperature=0.5, top_p=1.0, max_tokens=800\nRationale: larger chunks + more retrieved chunks reduce the chance of missing a relevant\nfact when a question spans news + price + filings, at the cost of more tokens and a\nslightly higher chance of retrieving noisy context."
+      },
+      "name": "Sticky Note - Tuned Configs",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1000,
+        1750
+      ],
+      "id": "sticky-note---tuned-configs"
+    },
+    {
+      "parameters": {
+        "width": 700,
+        "height": 260,
+        "color": 2,
+        "content": "## Import Note\n\nTwo nodes below use configuration that's sensitive to your n8n build version:\n\n1. **LLM as a Judge**: if it imports with Resource=Text/Operation=Complete instead of\n   Resource=Chat/Operation=Message a Model, delete and re-add a fresh OpenAI node.\n2. **Merge Answer + Chunks**: if the Mode dropdown rejects the imported value, reselect\n   it manually - you want the equivalent of 'Merge By Index' + 'Left Join'\n   (pairs item 1 of the answer with item 1 of the retrieved chunks; never drops the\n   answer if retrieval returns 0 chunks)."
+      },
+      "name": "Sticky Note - Version Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -680,
+        1450
+      ],
+      "id": "sticky-note---version-note"
+    },
+    {
+      "parameters": {},
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -620,
+        660
+      ],
+      "id": "manual-trigger",
+      "notes": "Run this once (and again after changing chunk size/overlap for a tuned config) to (re)build the Pinecone index.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "/data/global_news.csv",
+        "options": {}
+      },
+      "name": "Load News Articles (CSV)",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        500
+      ],
+      "id": "load-news-articles-csv",
+      "notes": "Replace fileSelector with the path copied from n8n 'Manage Files' after uploading global_news.csv",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "/data/stock_price_details.csv",
+        "options": {}
+      },
+      "name": "Load Stock Prices (CSV)",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        660
+      ],
+      "id": "load-stock-prices-csv",
+      "notes": "Replace fileSelector with the path copied from n8n 'Manage Files' after uploading stock_price_details.csv",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "/data/sec_filings_10q.pdf",
+        "options": {}
+      },
+      "name": "Load SEC Filing (PDF)",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        820
+      ],
+      "id": "load-sec-filing-pdf",
+      "notes": "Replace fileSelector with the path copied from n8n 'Manage Files' after uploading sec_filings_10q.pdf",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "chunkSize": 1000,
+        "chunkOverlap": 150
+      },
+      "name": "Recursive Character Text Splitter",
+      "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+      "typeVersion": 1,
+      "position": [
+        -160,
+        1120
+      ],
+      "id": "recursive-character-text-splitter",
+      "notes": "Baseline / Config 2 values. For Config 1 use 500/50, for Config 3 use 1500/250.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "dataType": "binary",
+        "textSplittingMode": "custom",
+        "options": {}
+      },
+      "name": "Default Data Loader",
+      "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
+      "typeVersion": 1,
+      "position": [
+        -160,
+        940
+      ],
+      "id": "default-data-loader",
+      "notes": "dataType=Binary because input comes from the Read/Write File nodes. Text Splitting Mode=Custom to use the Recursive Character Text Splitter sub-node.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": {}
+      },
+      "name": "Embeddings OpenAI",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1,
+      "position": [
+        40,
+        1120
+      ],
+      "id": "embeddings-openai",
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CRED_ID",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "pineconeIndex": {
+          "mode": "list",
+          "value": "globaledge-rag-poc"
+        },
+        "options": {}
+      },
+      "name": "Pinecone Vector Store - Insert",
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePinecone",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        660
+      ],
+      "id": "pinecone-vector-store---insert",
+      "notes": "Operation dropdown: 'Insert Documents'. Index must be created with Dimensions=1536, Metric=Cosine.",
+      "notesInFlow": false,
+      "credentials": {
+        "pineconeApi": {
+          "id": "REPLACE_WITH_PINECONE_CRED_ID",
+          "name": "PineconeApi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "name": "Chat Trigger",
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1,
+      "position": [
+        -620,
+        1120
+      ],
+      "id": "chat-trigger",
+      "notes": "Broker types a question here, e.g. one of the 5 test-case questions.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "model": {
+          "mode": "list",
+          "value": "gpt-4o-mini"
+        },
+        "options": {
+          "temperature": 0.2,
+          "topP": 1,
+          "maxTokens": 500
+        }
+      },
+      "name": "OpenAI Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [
+        -160,
+        1300
+      ],
+      "id": "openai-chat-model",
+      "notes": "Baseline / Config 2 values (temp 0.2, top_p 1.0, max_tokens 500). After import, click into Model and reselect gpt-4o-mini from the dropdown even if it looks pre-filled.",
+      "notesInFlow": false,
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CRED_ID",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "retrieve",
+        "pineconeIndex": {
+          "mode": "list",
+          "value": "globaledge-rag-poc"
+        },
+        "options": {}
+      },
+      "name": "Pinecone Vector Store - Retriever",
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePinecone",
+      "typeVersion": 1,
+      "position": [
+        40,
+        1500
+      ],
+      "id": "pinecone-vector-store---retriever",
+      "notes": "Operation dropdown: 'Retrieve Documents (As Vector Store for Chain/Tool)'. Same index as ingestion.",
+      "notesInFlow": false,
+      "credentials": {
+        "pineconeApi": {
+          "id": "REPLACE_WITH_PINECONE_CRED_ID",
+          "name": "PineconeApi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "topK": 4
+      },
+      "name": "Vector Store Retriever (Top-K)",
+      "type": "@n8n/n8n-nodes-langchain.retrieverVectorStore",
+      "typeVersion": 1,
+      "position": [
+        40,
+        1300
+      ],
+      "id": "vector-store-retriever-top-k",
+      "notes": "Top K=4 baseline/Config 2. Config 1 -> 3, Config 3 -> 6. This sub-node has no independent trigger - it's called internally by Question and Answer Chain, so it's normal that it never shows its own execution badge.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.chatInput }}",
+        "options": {
+          "systemPromptTemplate": "You are a market-intelligence assistant for GlobalEdge Brokerage. Brokers ask you plain-English questions before client calls.\n\nRules:\n1. Answer ONLY using the retrieved context below. Do not use outside knowledge.\n2. Every factual claim must cite its source in parentheses, e.g. (Source: Reuters, 2026-04-21) or (Source: 10-Q Filing, Risk Factors).\n3. If the retrieved context does not contain enough information to answer confidently, say so explicitly instead of guessing.\n4. Keep answers concise and client-call-ready: lead with the direct answer, then 2-3 supporting facts with sources.\n5. Never give explicit buy/sell financial advice - frame findings as informational signals the broker can discuss with their client.\n\nRetrieved Context:\n{context}"
+        }
+      },
+      "name": "Question and Answer Chain",
+      "type": "@n8n/n8n-nodes-langchain.chainRetrievalQa",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        1120
+      ],
+      "id": "question-and-answer-chain",
+      "notes": "System prompt must include the literal {context} placeholder. Output lands at $json.response.text.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": {}
+      },
+      "name": "Embeddings OpenAI 2",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1,
+      "position": [
+        40,
+        1660
+      ],
+      "id": "embeddings-openai-2",
+      "notes": "Must match the embedding model used for ingestion (text-embedding-3-small).",
+      "notesInFlow": false,
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CRED_ID",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "load",
+        "pineconeIndex": {
+          "mode": "list",
+          "value": "globaledge-rag-poc"
+        },
+        "prompt": "={{ $json.chatInput }}",
+        "topK": 4,
+        "options": {}
+      },
+      "name": "Pinecone Vector Store - Get Many (Eval)",
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePinecone",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        1500
+      ],
+      "id": "pinecone-vector-store---get-many-eval",
+      "notes": "Operation dropdown: 'Get Many'. Retrieves the same chunks the answer was grounded in, so the judge can score groundedness/context metrics.",
+      "notesInFlow": false,
+      "credentials": {
+        "pineconeApi": {
+          "id": "REPLACE_WITH_PINECONE_CRED_ID",
+          "name": "PineconeApi account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "name": "Chat Output",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        950
+      ],
+      "id": "chat-output",
+      "notes": "Surfaces the generated answer back to the chat window immediately, in parallel with evaluation below. Must be connected directly from Question and Answer Chain's main output.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "numberInputs": 2
+      },
+      "name": "Merge Answer + Chunks",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        100,
+        1120
+      ],
+      "id": "merge-answer-+-chunks",
+      "notes": "Want the equivalent of 'Merge By Index' + 'Left Join' - pairs the 1 answer item with the retrieved-chunks item(s) by position, and always keeps 1 output item even if retrieval returns 0 chunks. If the imported Mode value errors, reselect it manually in the dropdown.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "modelId": {
+          "mode": "list",
+          "value": "gpt-4o-mini"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are grading a RAG system's answer for a brokerage firm. You will be given:\n- The broker's QUESTION\n- The GENERATED ANSWER\n- The RETRIEVED CONTEXT chunks the system had available\n\nScore each on a 1-5 scale (5=best):\n- relevance: does the answer directly address the broker's question?\n- groundedness: is every claim in the answer supported by the retrieved context (no hallucination)?\n- context_precision: of the retrieved chunks, how much is actually relevant to the question (low noise)?\n- context_recall: does the retrieved context contain enough of the information needed to fully answer the question (nothing important missing)?\n\nReturn ONLY valid JSON in this exact shape, no other text:\n{\"relevance\": <1-5>, \"groundedness\": <1-5>, \"context_precision\": <1-5>, \"context_recall\": <1-5>, \"verdict\": \"Pass\" if the average of the four >= 3.5 else \"Fail\"}"
+            },
+            {
+              "role": "user",
+              "content": "=QUESTION:\n{{ $('Chat Trigger').item.json.chatInput }}\n\nGENERATED ANSWER:\n{{ $('Question and Answer Chain').item.json.response.text }}\n\nRETRIEVED CONTEXT:\n{{ $('Pinecone Vector Store - Get Many (Eval)').all().map(d => d.json.pageContent || d.json.text || '').join('\\n---\\n') }}"
+            }
+          ]
+        },
+        "simplify": true,
+        "options": {
+          "temperature": 0
+        }
+      },
+      "name": "LLM as a Judge",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        340,
+        1120
+      ],
+      "id": "llm-as-a-judge",
+      "notes": "Resource=Chat, Operation=Message a Model. Output JSON text lands at $json.output[0].content[0].text (OpenAI Responses API shape) - parse that in the next node, not $json.message.content.",
+      "notesInFlow": false,
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CRED_ID",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "fields": {
+          "values": [
+            {
+              "name": "chatinput",
+              "stringValue": "={{ $('Chat Trigger').item.json.chatInput }}",
+              "type": "string"
+            },
+            {
+              "name": "Answer",
+              "stringValue": "={{ $('Question and Answer Chain').item.json.response.text }}",
+              "type": "string"
+            },
+            {
+              "name": "relevance",
+              "stringValue": "={{ JSON.parse($json.output[0].content[0].text).relevance }}",
+              "type": "string"
+            },
+            {
+              "name": "groundedness",
+              "stringValue": "={{ JSON.parse($json.output[0].content[0].text).groundedness }}",
+              "type": "string"
+            },
+            {
+              "name": "context_precision",
+              "stringValue": "={{ JSON.parse($json.output[0].content[0].text).context_precision }}",
+              "type": "string"
+            },
+            {
+              "name": "context_recall",
+              "stringValue": "={{ JSON.parse($json.output[0].content[0].text).context_recall }}",
+              "type": "string"
+            },
+            {
+              "name": "verdict",
+              "stringValue": "={{ JSON.parse($json.output[0].content[0].text).verdict }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Extract Evaluation Metrics",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        580,
+        1120
+      ],
+      "id": "extract-evaluation-metrics",
+      "notes": "Field names match the lab's pre-built 'evaluation_results' Data Table columns exactly (case-sensitive: 'Answer' capitalized, rest lowercase). Add a 'config_name' field here too if you add that column to the Data Table for the Tuned RAG comparison.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTable": {
+          "mode": "list",
+          "value": "evaluation_results"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "chatinput": "={{ $json.chatinput }}",
+            "Answer": "={{ $json.Answer }}",
+            "relevance": "={{ $json.relevance }}",
+            "groundedness": "={{ $json.groundedness }}",
+            "context_precision": "={{ $json.context_precision }}",
+            "context_recall": "={{ $json.context_recall }}",
+            "verdict": "={{ $json.verdict }}"
+          }
+        }
+      },
+      "name": "Log Evaluation Results",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "position": [
+        820,
+        1120
+      ],
+      "id": "log-evaluation-results",
+      "notes": "Matches the lab's pre-built Data Table 'evaluation_results'. Resource=Row, Operation=Insert, Mapping Column Mode=Map Each Column Manually.",
+      "notesInFlow": false
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load News Articles (CSV)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Load Stock Prices (CSV)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Load SEC Filing (PDF)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load News Articles (CSV)": {
+      "main": [
+        [
+          {
+            "node": "Pinecone Vector Store - Insert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Stock Prices (CSV)": {
+      "main": [
+        [
+          {
+            "node": "Pinecone Vector Store - Insert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load SEC Filing (PDF)": {
+      "main": [
+        [
+          {
+            "node": "Pinecone Vector Store - Insert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recursive Character Text Splitter": {
+      "ai_textSplitter": [
+        [
+          {
+            "node": "Default Data Loader",
+            "type": "ai_textSplitter",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Default Data Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Pinecone Vector Store - Insert",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Pinecone Vector Store - Insert",
+            "type": "ai_embedding",
+            "index": 0
+          },
+          {
+            "node": "Pinecone Vector Store - Retriever",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat Trigger": {
+      "main": [
+        [
+          {
+            "node": "Question and Answer Chain",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Pinecone Vector Store - Get Many (Eval)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Question and Answer Chain",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vector Store Retriever (Top-K)": {
+      "ai_retriever": [
+        [
+          {
+            "node": "Question and Answer Chain",
+            "type": "ai_retriever",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pinecone Vector Store - Retriever": {
+      "ai_vectorStore": [
+        [
+          {
+            "node": "Vector Store Retriever (Top-K)",
+            "type": "ai_vectorStore",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI 2": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Pinecone Vector Store - Get Many (Eval)",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Question and Answer Chain": {
+      "main": [
+        [
+          {
+            "node": "Merge Answer + Chunks",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Chat Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pinecone Vector Store - Get Many (Eval)": {
+      "main": [
+        [
+          {
+            "node": "Merge Answer + Chunks",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Answer + Chunks": {
+      "main": [
+        [
+          {
+            "node": "LLM as a Judge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM as a Judge": {
+      "main": [
+        [
+          {
+            "node": "Extract Evaluation Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Evaluation Metrics": {
+      "main": [
+        [
+          {
+            "node": "Log Evaluation Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
